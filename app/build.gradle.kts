@@ -3,17 +3,17 @@ plugins {
 }
 
 android {
-    namespace = "com.example.budsplitter"
-    compileSdk = 35
+    // The app's unique ID on Google Play. It can never be changed after the
+    // first upload, and Google rejects IDs that start with "com.example".
+    namespace = "io.github.iamhassanrazach.babyaware"
+    compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.example.budsplitter"
+        applicationId = "io.github.iamhassanrazach.babyaware"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        targetSdk = 36          // Google Play requires 36 for new apps since 31 Aug 2026
+        versionCode = 2
+        versionName = "1.1"
 
         // Required by Oboe to prevent the [CXX1212] error
         externalNativeBuild {
@@ -39,19 +39,13 @@ android {
         }
     }
     buildFeatures {
-        viewBinding = true
-        prefab = true
+        prefab = true           // lets CMake find the Oboe library
     }
 }
 
 dependencies {
+    // Low-latency audio (microphone in, earbuds out)
     implementation("com.google.oboe:oboe:1.9.3")
-
-    implementation(libs.androidx.appcompat)
-    implementation(libs.androidx.constraintlayout)
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.material)
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(libs.androidx.junit)
+    // Google Play purchases (the one-time Premium unlock)
+    implementation("com.android.billingclient:billing:9.1.0")
 }

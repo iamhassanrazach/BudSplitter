@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "BudSplitter"
+rootProject.name = "BabyAware"
 include(":app")

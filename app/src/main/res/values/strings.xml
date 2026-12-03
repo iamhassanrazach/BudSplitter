@@ -1,17 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BudSplitter</string>
-    <string name="instruction_text">Tap Start with your Galaxy Buds on</string>
-    <string name="btn_start_audio">Start Audio</string>
-    <string name="btn_stop_audio">Stop Audio</string>
-    <string name="status_streaming">Active!\nLeft: Media | Right: Ambient Mic</string>
-    <string name="status_stopped">Audio Stopped</string>
-    <string name="permission_required_toast">Microphone permission is required</string>
-    <string name="label_ambient_volume">Ambient Mic Amplification</string>
-    <string name="btn_open_sound_balance">Configure Left Ear Only (Settings)</string>
-    <string name="switch_split_mode">Split Mode (Left Only Media)</string>
+    <string name="app_name">BabyAware</string>
+    <string name="tagline">Hear the nursery in your earbuds. Keep your music.</string>
 
-    <!-- Required format & mode strings for MainActivity.kt -->
-    <string name="ambient_mic_gain_format">Ambient Mic Gain: %1$d%%</string>
-    <string name="mode_split">Split Mode: Left Ear Music Only</string>
-    <string name="mode_dual">Dual Mode: Music in Both Ears</string>
+    <!-- Status card and notification -->
+    <string name="status_idle">Not monitoring</string>
+    <string name="status_idle_sub">Leave this phone near your baby, keep your earbuds in, then press Start.</string>
+    <string name="status_arming">Starting in %1$d s</string>
+    <string name="status_arming_sub">Put the phone down and leave the room. A soft chime in your earbuds tells you when monitoring begins.</string>
+    <string name="status_listening">Listening</string>
+    <string name="status_listening_sub">The room is quiet. Your music plays as usual.</string>
+    <string name="status_alert">Sound in the nursery</string>
+    <string name="status_alert_sub">Playing the room in your earbuds. Other audio is turned down.</string>
+    <string name="status_no_earbuds">Earbuds disconnected</string>
+    <string name="status_no_earbuds_sub">You will not hear anything until they reconnect. Stay within Bluetooth range of this phone.</string>
+    <string name="status_in_call">Paused during the call</string>
+    <string name="status_in_call_sub">Android gives the microphone to the call. Monitoring resumes when the call ends. In earbuds-in-nursery mode, switch the call to the speaker: it may otherwise go to the nursery earbuds.</string>
+    <string name="free_session_left">Free session: %1$d min left</string>
+    <string name="session_ended_title">Free session ended</string>
+    <string name="session_ended_text">Monitoring has stopped. Open BabyAware to start again.</string>
+    <string name="room_level">Room sound level</string>
+
+    <!-- Buttons -->
+    <string name="btn_start">Start monitoring</string>
+    <string name="btn_stop">Stop monitoring</string>
+    <string name="listen_now">Listen to the room now</string>
+    <string name="test_sound">Play the alert sound</string>
+    <string name="stop">Stop</string>
+    <string name="cancel">Cancel</string>
+    <string name="open_settings">Open settings</string>
+    <string name="i_understand">I understand</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="sensitivity">Sensitivity</string>
+    <string name="sensitivity_hint">Higher reacts to quieter sounds.</string>
+    <string name="volume">Nursery volume</string>
+    <string name="ear_title">Play the nursery in</string>
+    <string name="ear_both">Both ears</string>
+    <string name="ear_left">Left</string>
+    <string name="ear_right">Right</string>
+    <string name="pause_music">Pause other audio instead of lowering it</string>
+
+    <!-- Premium -->
+    <string name="premium_title">BabyAware Premium</string>
+    <string name="premium_body">Free sessions stop after 30 minutes. Premium removes the limit, so you can monitor all night. One payment, no subscription.</string>
+    <string name="premium_buy_price">Unlock for %1$s</string>
+    <string name="premium_buy">Unlock Premium</string>
+    <string name="premium_owned">Premium is unlocked. Monitoring has no time limit. Thank you!</string>
+    <string name="premium_unavailable">Purchases only work in the version installed from Google Play.</string>
+    <string name="debug_premium">Debug build: pretend Premium is unlocked</string>
+
+    <!-- Activity log -->
+    <string name="log_title">Recent activity</string>
+    <string name="log_empty">Nothing yet. Sounds detected while monitoring are listed here.</string>
+    <string name="log_entry">%1$s · sound for %2$s</string>
+    <string name="duration_seconds">%1$d s</string>
+    <string name="duration_minutes">%1$d min %2$d s</string>
+
+    <!-- Dialogs -->
+    <string name="disclaimer_title">Before you start</string>
+    <string name="safety_note">BabyAware is a convenience, not a safety device. It only works while your earbuds stay connected to this phone, which usually means the same flat, and it pauses during phone calls. Never rely on it as your only way of checking on a child.</string>
+    <string name="mic_title">Microphone needed</string>
+    <string name="mic_text">BabyAware listens through this phone\'s microphone. The sound goes straight to your earbuds. It is never recorded and never leaves this phone.</string>
+    <string name="earbuds_title">Connect your earbuds first</string>
+    <string name="earbuds_text">Connect Bluetooth or wired earbuds to this phone. BabyAware never plays through the phone\'s speaker, so it cannot wake your baby.</string>
+    <string name="engine_failed">Could not start the microphone. Close other apps that are using it and try again.</string>
+
+    <string name="notification_channel">Monitoring</string>
+    <string name="alert_channel">Nursery alerts</string>
+
+    <!-- Mode: where the microphone is -->
+    <string name="mode_title">What stays with your baby?</string>
+    <string name="mode_phone">This phone (you wear the earbuds)</string>
+    <string name="mode_earbuds">The earbuds (this phone stays with you)</string>
+    <string name="mode_phone_hint">The phone listens next to the crib. You hear the room in your earbuds and keep your music.</string>
+    <string name="mode_earbuds_hint">Take the earbuds out of their case and leave them near the crib. Keep this phone with you and use it as usual. When your baby makes a sound, the phone vibrates, pops up an alert and plays the room on its speaker. Sound from other apps on this phone may play in the nursery earbuds, so keep it on silent or use other headphones.</string>
+
+    <!-- Earbuds-in-nursery mode texts -->
+    <string name="status_idle_sub_phone">Connect your earbuds, take them out of the case and put them near your baby. Keep this phone with you, then press Start.</string>
+    <string name="status_arming_sub_phone">Leave the earbuds near your baby. A soft chime on this phone tells you when monitoring begins.</string>
+    <string name="status_listening_sub_phone">The room is quiet. Use your phone as usual.</string>
+    <string name="status_alert_sub_phone">Playing the room on this phone. Other audio is turned down.</string>
+    <string name="status_link_lost">Lost the nursery earbuds</string>
+    <string name="status_link_lost_sub">The earbuds are out of range, switched off or out of battery. You will not hear the nursery until they reconnect.</string>
+    <string name="alert_notification_text">Tap Listen to hear the room, or open BabyAware.</string>
+    <string name="listen_toggle">Listen</string>
+    <string name="earbuds_text_nursery">Connect Bluetooth earbuds that have a microphone (the kind you can take calls with), take them out of the case, then try again.</string>
 </resources>

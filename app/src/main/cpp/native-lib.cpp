@@ -1,252 +1,249 @@
+// Connects the BabyAware audio core (monitor_core.h) to the phone:
+//   phone microphone -> MonitorCore -> earbuds
+// using Google's Oboe audio library, and exposes it to Kotlin (AudioEngine.kt).
+
 #include <jni.h>
-#include <oboe/Oboe.h>
-#include <cmath>
-#include <vector>
-#include <memory>
-#include <atomic>
-#include <algorithm>
 #include <android/log.h>
+#include <oboe/Oboe.h>
 
-#define TAG "BudSplitterNative"
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#include <atomic>
+#include <memory>
+#include <mutex>
 
-class JitterAudioBuffer {
+#include "monitor_core.h"
+
+#define LOG_TAG "BabyAwareNative"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+constexpr int32_t kSampleRate = 48000;
+
+// One core for the whole app process. It keeps its settings and its learned
+// background-noise level even when the audio streams are restarted (which
+// happens every time earbuds connect or disconnect).
+babyaware::MonitorCore gCore;
+
+// The three callback objects below are globals on purpose: Oboe may still be
+// inside one of them on its own thread while the Kotlin side is already
+// restarting the engine, so they must never be destroyed.
+
+std::atomic<bool> gNeedsRestart{false};
+
+class InputCallback : public oboe::AudioStreamDataCallback {
 public:
-    explicit JitterAudioBuffer(size_t capacity)
-            : mBuffer(capacity, 0.0f), mCapacity(capacity), mWritePos(0), mReadPos(0.0) {}
-
-    void write(const float* data, size_t frames) {
-        if (!data || frames == 0) return;
-        for (size_t i = 0; i < frames; ++i) {
-            size_t w = mWritePos.load(std::memory_order_relaxed);
-            mBuffer[w] = data[i];
-            mWritePos.store((w + 1) % mCapacity, std::memory_order_release);
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream* stream, void* audioData,
+                                          int32_t numFrames) override {
+        if (audioData && numFrames > 0) {
+            gCore.onInput(static_cast<const float*>(audioData), static_cast<size_t>(numFrames),
+                          stream->getSampleRate());
         }
+        return oboe::DataCallbackResult::Continue;
     }
-
-    void read(float* outData, size_t frames) {
-        if (!outData || frames == 0) return;
-
-        size_t w = mWritePos.load(std::memory_order_acquire);
-        double r = mReadPos.load(std::memory_order_relaxed);
-
-        double occupancy = static_cast<double>(w) - r;
-        if (occupancy < 0) occupancy += static_cast<double>(mCapacity);
-
-        constexpr double targetOccupancy = 384.0;
-        double drift = (occupancy - targetOccupancy) / 10000.0;
-        drift = std::clamp(drift, -0.05, 0.05);
-        double step = 1.0 + drift;
-
-        for (size_t i = 0; i < frames; ++i) {
-            size_t idx0 = static_cast<size_t>(r) % mCapacity;
-            size_t idx1 = (idx0 + 1) % mCapacity;
-            double frac = r - std::floor(r);
-
-            outData[i] = static_cast<float>(mBuffer[idx0] * (1.0 - frac) + mBuffer[idx1] * frac);
-
-            r += step;
-            if (r >= static_cast<double>(mCapacity)) {
-                r -= static_cast<double>(mCapacity);
-            }
-        }
-        mReadPos.store(r, std::memory_order_release);
-    }
-
-private:
-    std::vector<float> mBuffer;
-    const size_t mCapacity;
-    std::atomic<size_t> mWritePos;
-    std::atomic<double> mReadPos;
 };
 
-class SplitAudioEngine : public oboe::AudioStreamDataCallback {
+class OutputCallback : public oboe::AudioStreamDataCallback {
 public:
-    SplitAudioEngine() : mMicBuffer(16384) {
-        mScratchMic.resize(2048, 0.0f);
+    oboe::DataCallbackResult onAudioReady(oboe::AudioStream* stream, void* audioData,
+                                          int32_t numFrames) override {
+        if (audioData && numFrames > 0) {
+            gCore.onOutput(static_cast<float*>(audioData), static_cast<size_t>(numFrames),
+                           stream->getSampleRate());
+        }
+        return oboe::DataCallbackResult::Continue;
     }
+};
 
-    ~SplitAudioEngine() {
-        stop();
+class ErrorCallback : public oboe::AudioStreamErrorCallback {
+public:
+    // Oboe calls this (on its own thread) after a stream died, typically because
+    // earbuds connected or disconnected. We only raise a flag here; the Kotlin
+    // service notices it and restarts the engine from the main thread.
+    void onErrorAfterClose(oboe::AudioStream* /*stream*/, oboe::Result error) override {
+        LOGI("Audio stream closed (%s), restart requested", oboe::convertToText(error));
+        gNeedsRestart.store(true);
     }
+};
 
-    bool start() {
-        // 1. Input Stream (Microphone)
-        oboe::AudioStreamBuilder inBuilder;
-        inBuilder.setDirection(oboe::Direction::Input)
-                ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+InputCallback gInputCallback;
+OutputCallback gOutputCallback;
+ErrorCallback gErrorCallback;
+
+// Owns the two audio streams (microphone and earbuds).
+class Engine {
+public:
+    ~Engine() { stop(); }
+
+    // micDeviceId / outDeviceId: 0 = let Android choose.
+    // voiceCommunication: use the "phone call" microphone path. Needed when the
+    // microphone is a Bluetooth headset, which Android only opens in call mode.
+    bool start(int32_t micDeviceId, int32_t outDeviceId, bool voiceCommunication) {
+        gNeedsRestart.store(false);
+
+        // ---- microphone ----
+        oboe::AudioStreamBuilder in;
+        in.setDirection(oboe::Direction::Input)
+                ->setPerformanceMode(oboe::PerformanceMode::None)
                 ->setSharingMode(oboe::SharingMode::Shared)
                 ->setFormat(oboe::AudioFormat::Float)
+                ->setFormatConversionAllowed(true)
                 ->setChannelCount(oboe::ChannelCount::Mono)
-                ->setInputPreset(oboe::InputPreset::VoiceRecognition)
-                ->setDataCallback(&mInputCallback);
-
-        oboe::Result res = inBuilder.openStream(recordingStream);
-        if (res != oboe::Result::OK) {
-            LOGE("Failed to open input stream: %s", oboe::convertToText(res));
+                ->setChannelConversionAllowed(true)
+                ->setSampleRate(kSampleRate)
+                ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+                // VoiceRecognition = the plainest microphone signal Android offers
+                // (no automatic gain control fighting the loudness detector).
+                ->setInputPreset(voiceCommunication ? oboe::InputPreset::VoiceCommunication
+                                                    : oboe::InputPreset::VoiceRecognition)
+                ->setDataCallback(&gInputCallback)
+                ->setErrorCallback(&gErrorCallback);
+        if (micDeviceId > 0) {
+            // Force the microphone that is in the nursery: the phone's own one,
+            // or the earbuds' one in "earbuds in the nursery" mode.
+            in.setDeviceId(micDeviceId);
+        }
+        oboe::Result result = in.openStream(mInput);
+        if (result != oboe::Result::OK) {
+            LOGE("Could not open the microphone: %s", oboe::convertToText(result));
+            stop();
             return false;
         }
 
-        int32_t inSampleRate = recordingStream->getSampleRate();
-
-        // 2. Output Stream (Standard High-Quality Stereo Media Channel)
-        oboe::AudioStreamBuilder outBuilder;
-        outBuilder.setDirection(oboe::Direction::Output)
-                ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+        // ---- earbuds ----
+        oboe::AudioStreamBuilder out;
+        out.setDirection(oboe::Direction::Output)
+                ->setPerformanceMode(oboe::PerformanceMode::None)
                 ->setSharingMode(oboe::SharingMode::Shared)
                 ->setFormat(oboe::AudioFormat::Float)
+                ->setFormatConversionAllowed(true)
                 ->setChannelCount(oboe::ChannelCount::Stereo)
-                ->setSampleRate(inSampleRate)
+                ->setChannelConversionAllowed(true)
+                ->setSampleRate(kSampleRate)
+                ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+                // Media = the same route and volume as music, so it plays in the
+                // earbuds in normal stereo quality.
                 ->setUsage(oboe::Usage::Media)
-                ->setContentType(oboe::ContentType::Music)
-                ->setDataCallback(this);
-
-        res = outBuilder.openStream(playbackStream);
-        if (res != oboe::Result::OK) {
-            LOGE("Failed to open output stream: %s", oboe::convertToText(res));
-            recordingStream->close();
-            recordingStream.reset();
+                ->setContentType(oboe::ContentType::Speech)
+                ->setDataCallback(&gOutputCallback)
+                ->setErrorCallback(&gErrorCallback);
+        if (outDeviceId > 0) {
+            // "Earbuds in the nursery" mode: play on the phone's speaker, never
+            // on the earbuds that are lying next to the baby.
+            out.setDeviceId(outDeviceId);
+        }
+        result = out.openStream(mOutput);
+        if (result != oboe::Result::OK) {
+            LOGE("Could not open the output: %s", oboe::convertToText(result));
+            stop();
             return false;
         }
 
-        mInputCallback.setBuffer(&mMicBuffer);
-
-        res = playbackStream->start();
-        if (res != oboe::Result::OK) {
-            LOGE("Failed to start playback stream: %s", oboe::convertToText(res));
-            playbackStream->close();
-            playbackStream.reset();
-            recordingStream->close();
-            recordingStream.reset();
+        result = mOutput->requestStart();
+        if (result == oboe::Result::OK) {
+            result = mInput->requestStart();
+        }
+        if (result != oboe::Result::OK) {
+            LOGE("Could not start audio: %s", oboe::convertToText(result));
+            stop();
             return false;
         }
 
-        res = recordingStream->start();
-        if (res != oboe::Result::OK) {
-            LOGE("Failed to start recording stream: %s", oboe::convertToText(res));
-            playbackStream->stop();
-            playbackStream->close();
-            playbackStream.reset();
-            recordingStream->close();
-            recordingStream.reset();
-            return false;
-        }
-
-        LOGI("SplitAudioEngine started successfully at %d Hz", inSampleRate);
+        LOGI("Audio running: mic %d Hz / %d ch, output %d Hz / %d ch",
+             mInput->getSampleRate(), mInput->getChannelCount(),
+             mOutput->getSampleRate(), mOutput->getChannelCount());
         return true;
     }
 
     void stop() {
-        if (recordingStream) {
-            recordingStream->stop();
-            recordingStream->close();
-            recordingStream.reset();
+        if (mInput) {
+            mInput->stop();
+            mInput->close();
+            mInput.reset();
         }
-        if (playbackStream) {
-            playbackStream->stop();
-            playbackStream->close();
-            playbackStream.reset();
+        if (mOutput) {
+            mOutput->stop();
+            mOutput->close();
+            mOutput.reset();
         }
-        LOGI("SplitAudioEngine stopped safely.");
-    }
-
-    void setMicGain(float gain) {
-        mMicGain.store(gain, std::memory_order_relaxed);
-    }
-
-    void setRoutingMode(int mode) {
-        mRoutingMode.store(mode, std::memory_order_relaxed);
-    }
-
-    class EngineInputCallback : public oboe::AudioStreamDataCallback {
-    public:
-        void setBuffer(JitterAudioBuffer* buf) { mBuf = buf; }
-
-        oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* audioData, int32_t numFrames) override {
-            if (mBuf && audioData && numFrames > 0) {
-                mBuf->write(static_cast<const float*>(audioData), static_cast<size_t>(numFrames));
-            }
-            return oboe::DataCallbackResult::Continue;
-        }
-    private:
-        JitterAudioBuffer* mBuf = nullptr;
-    } mInputCallback;
-
-    oboe::DataCallbackResult onAudioReady(oboe::AudioStream*, void* audioData, int32_t numFrames) override {
-        auto* outputBuffer = static_cast<float*>(audioData);
-        if (!outputBuffer || numFrames <= 0) {
-            return oboe::DataCallbackResult::Continue;
-        }
-
-        size_t framesToRead = static_cast<size_t>(numFrames);
-        if (framesToRead > mScratchMic.size()) {
-            framesToRead = mScratchMic.size();
-        }
-
-        mMicBuffer.read(mScratchMic.data(), framesToRead);
-
-        float gain = mMicGain.load(std::memory_order_relaxed);
-        int mode = mRoutingMode.load(std::memory_order_relaxed);
-
-        for (size_t i = 0; i < framesToRead; ++i) {
-            float rawSample = mScratchMic[i] * gain;
-            if (std::abs(rawSample) < 1.0e-15f) rawSample = 0.0f;
-            float mic = std::tanh(rawSample);
-
-            if (mode == 0) {
-                // SPLIT: Left receives 0 from engine (media routes here), Right receives ambient mic
-                outputBuffer[i * 2]     = 0.0f;
-                outputBuffer[i * 2 + 1] = mic;
-            } else {
-                // DUAL: Ambient mic broadcast to both ears
-                outputBuffer[i * 2]     = mic * 0.7f;
-                outputBuffer[i * 2 + 1] = mic * 0.7f;
-            }
-        }
-
-        return oboe::DataCallbackResult::Continue;
     }
 
 private:
-    std::shared_ptr<oboe::AudioStream> recordingStream;
-    std::shared_ptr<oboe::AudioStream> playbackStream;
-    JitterAudioBuffer mMicBuffer;
-    std::vector<float> mScratchMic;
-    std::atomic<float> mMicGain{2.0f};
-    std::atomic<int> mRoutingMode{0};
+    std::shared_ptr<oboe::AudioStream> mInput;
+    std::shared_ptr<oboe::AudioStream> mOutput;
 };
 
-static std::unique_ptr<SplitAudioEngine> gEngine;
+std::mutex gEngineMutex;
+std::unique_ptr<Engine> gEngine;
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_budsplitter_MainActivity_nativeStartAudio(JNIEnv*, jobject) {
-    if (!gEngine) {
-        gEngine = std::make_unique<SplitAudioEngine>();
-        if (!gEngine->start()) {
-            gEngine.reset();
-        }
+}  // namespace
+
+// The names below must match the Kotlin object
+// io.github.iamhassanrazach.babyaware.AudioEngine exactly.
+#define JNI_FN(name) Java_io_github_iamhassanrazach_babyaware_AudioEngine_##name
+
+extern "C" {
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeStart)(JNIEnv*, jobject, jint micDeviceId, jint outDeviceId,
+                                                jboolean voiceCommunication) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    gEngine.reset();
+    auto engine = std::make_unique<Engine>();
+    if (!engine->start(micDeviceId, outDeviceId, voiceCommunication == JNI_TRUE)) {
+        return JNI_FALSE;
     }
+    gEngine = std::move(engine);
+    return JNI_TRUE;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_budsplitter_MainActivity_nativeStopAudio(JNIEnv*, jobject) {
-    if (gEngine) {
-        gEngine->stop();
-        gEngine.reset();
-    }
+JNIEXPORT void JNICALL JNI_FN(nativeStop)(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    gEngine.reset();
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_budsplitter_MainActivity_nativeSetMicGain(JNIEnv*, jobject, jfloat gain) {
-    if (gEngine) {
-        gEngine->setMicGain(gain);
-    }
+JNIEXPORT jboolean JNICALL JNI_FN(nativeNeedsRestart)(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gEngineMutex);
+    return (gEngine && gNeedsRestart.load()) ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_example_budsplitter_MainActivity_nativeSetRoutingMode(JNIEnv*, jobject, jint mode) {
-    if (gEngine) {
-        gEngine->setRoutingMode(mode);
-    }
+JNIEXPORT void JNICALL JNI_FN(nativeSetSensitivity)(JNIEnv*, jobject, jfloat sensitivity01) {
+    gCore.setSensitivity(sensitivity01);
 }
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetGain)(JNIEnv*, jobject, jfloat gain) {
+    gCore.setGain(gain);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetEarMode)(JNIEnv*, jobject, jint mode) {
+    gCore.setEarMode(mode);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetArmed)(JNIEnv*, jobject, jboolean armed) {
+    gCore.setArmed(armed == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetManualListen)(JNIEnv*, jobject, jboolean on) {
+    gCore.setManualListen(on == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativeSetOutputMuted)(JNIEnv*, jobject, jboolean muted) {
+    gCore.setOutputMuted(muted == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL JNI_FN(nativePlayChime)(JNIEnv*, jobject, jint kind) {
+    gCore.playChime(kind);
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(nativeIsAlertActive)(JNIEnv*, jobject) {
+    return gCore.alertActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL JNI_FN(nativeLevelDb)(JNIEnv*, jobject) {
+    return gCore.levelDb();
+}
+
+JNIEXPORT jfloat JNICALL JNI_FN(nativeFloorDb)(JNIEnv*, jobject) {
+    return gCore.floorDb();
+}
+
+}  // extern "C"
